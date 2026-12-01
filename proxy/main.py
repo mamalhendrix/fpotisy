@@ -8,6 +8,7 @@ import sqlite3
 import asyncio
 import threading
 import traceback
+from datetime import datetime, timezone
 import urllib.parse
 
 import httpx
@@ -35,6 +36,10 @@ NAVIDROME_URL = os.getenv("NAVIDROME_URL", "http://navidrome:4533")
 MUSIC_DIR = os.getenv("MUSIC_FOLDER", "/music")
 ONE_API_TOKEN = os.getenv("ONE_API_TOKEN", "")
 ONE_API_URL = "https://api.one-api.ir/deezer/v1"
+
+# Lyrics come from LRCLIB (free, no key, synced lyrics). Change LRCLIB_URL for a mirror.
+LRCLIB_URL = os.getenv("LRCLIB_URL", "https://lrclib.net").rstrip("/")
+LYRICS_HEADERS = {"User-Agent": f"NavidromeMusicProxy/1.0 ({os.getenv('MB_CONTACT', 'self-hosted')})"}
 
 # Search / metadata come from Deezer's own free API; One-API is only used for downloads.
 # DEEZER_API can point at a relay if the server cannot reach api.deezer.com directly.
@@ -117,6 +122,23 @@ class Store:
             for key, val in items:
                 if self.pending.get(key) is val:
                     del self.pending[key]
+
+    def items(self, ns: str) -> dict:
+        """Every live entry of one namespace as {key: value}."""
+        now = time.time()
+        with self.lock:
+            rows = self.db.execute("SELECT k, v FROM kv WHERE ns=? AND exp>?", (ns, now)).fetchall()
+            out = {k: json.loads(v) for k, v in rows}
+            for (n, k), (v, exp) in self.pending.items():
+                if n == ns and exp > now:
+                    out[k] = v
+        return out
+
+    def delete(self, ns: str, k: str):
+        with self.lock:
+            self.pending.pop((ns, k), None)
+            self.db.execute("DELETE FROM kv WHERE ns=? AND k=?", (ns, k))
+            self.db.commit()
 
     def purge(self):
         with self.lock:
@@ -364,6 +386,9 @@ async def dz_api(path: str):
                     r.raise_for_status()
                     d = r.json()
                 except (httpx.TransportError, httpx.HTTPStatusError, ValueError) as e:
+                    code = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else 0
+                    if 400 <= code < 500 and code != 429:         # a missing item, not an outage
+                        raise HTTPException(404, f"Deezer answered {code} for {path}")
                     print(f"Deezer API unreachable ({e!r}); not trying it again for 2 minutes")
                     _deezer_down_until = time.monotonic() + 120
                     break
@@ -675,6 +700,16 @@ async def ensure_local(song_id: str, auth_params: dict) -> str:
         except Exception as e:
             print(f"Tagging failed (file still saved): {e}")
 
+        try:                                           # lyrics file next to the song (.lrc synced, .txt plain)
+            lyr = await asyncio.wait_for(fetch_lyrics(artist, title, meta.get("album"), meta.get("duration", 0)), 12)
+            if lyr:
+                ext, text = (".lrc", lyr["lrc"]) if lyr.get("lrc") else (".txt", lyr.get("plain"))
+                if text:
+                    with open(os.path.splitext(dest)[0] + ext, "w", encoding="utf-8") as fh:
+                        fh.write(text)
+        except Exception as e:
+            print(f"No lyrics file for {title}: {e!r}")
+
         t = asyncio.create_task(trigger_scan(auth_params))
         _bg_tasks.add(t)
         t.add_done_callback(_bg_tasks.discard)
@@ -763,6 +798,233 @@ def with_image(payload: dict, request: Request, params: dict) -> dict:
     if out.get("coverArt"):
         out["artistImageUrl"] = image_url(request, params, out["coverArt"])
     return out
+
+
+# ---------- SAVED DEEZER PLAYLISTS + ADDING TRACKS ON THE FLY ----------
+# Navidrome only knows tracks that are in the library. So:
+#  - the heart on a Deezer playlist/album saves it as a read-only playlist that this proxy adds to the
+#    client's Playlists list (no download; tracks are fetched when played);
+#  - tracks added to a Navidrome playlist, or hearted, are downloaded first and then added by their library id.
+
+SAVED_NS = "saved_playlists"
+TEN_YEARS = 10 * 365 * 86400
+MAX_ON_THE_FLY = 25                      # tracks per request, to protect the One-API quota
+_playlist_sem = asyncio.Semaphore(1)     # one download-and-add job at a time
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def spawn(coro):
+    t = asyncio.create_task(coro)
+    _bg_tasks.add(t)
+    t.add_done_callback(_bg_tasks.discard)
+
+
+def auth_of(params: dict) -> dict:
+    return {k: v for k, v in params.items() if k in ("u", "p", "t", "s", "v", "c")}
+
+
+async def save_deezer_collection(item_id: str) -> bool:
+    """Heart on a Deezer playlist or album: keep it as a read-only playlist."""
+    if item_id.startswith("deezer-playlist-"):
+        kind, raw = "playlist", item_id.replace("deezer-playlist-", "")
+        payload = await fetch_deezer_playlist_payload(raw, item_id)
+    elif item_id.startswith("deezer-album-"):
+        kind, raw = "album", item_id.replace("deezer-album-", "")
+        payload = await fetch_deezer_album_payload(raw, item_id)
+    else:
+        return False
+    if not payload or not payload.get("song"):
+        return False
+    name = (payload.get("name") or "").replace("[Playlist] ", "", 1)
+    if kind == "album":
+        name = f"{payload.get('artist', '')} - {name}".strip(" -")
+    key = f"{kind}-{raw}"
+    store.put(SAVED_NS, key, {"key": key, "kind": kind, "raw": raw, "name": name or f"Deezer {kind}",
+                              "cover": item_id, "created": _now_iso()}, TEN_YEARS)
+    return True
+
+
+def unsave_deezer_collection(item_id: str):
+    for prefix, kind in (("deezer-playlist-", "playlist"), ("deezer-album-", "album")):
+        if item_id.startswith(prefix):
+            store.delete(SAVED_NS, f"{kind}-{item_id.replace(prefix, '')}")
+
+
+async def virtual_playlist(vid: str, owner: str, with_songs: bool):
+    key = vid.replace("dzpl-", "", 1)
+    hit = store.get(SAVED_NS, key)
+    if not hit:
+        return None
+    m = hit[0]
+    payload = (await fetch_deezer_playlist_payload(m["raw"], m["cover"])) if m["kind"] == "playlist" \
+        else await fetch_deezer_album_payload(m["raw"], m["cover"])
+    songs = (payload or {}).get("song", [])
+    out = {"id": vid, "name": m["name"], "comment": "Saved from Deezer", "owner": owner, "public": False,
+           "songCount": len(songs), "duration": sum(x.get("duration", 0) for x in songs),
+           "created": m["created"], "changed": m["created"], "coverArt": m["cover"]}
+    if with_songs:
+        out["entry"] = songs
+    return out
+
+
+async def navidrome_song_id(song_id: str, auth: dict):
+    """Download the track if needed, wait until Navidrome has indexed it, and return its library id."""
+    await ensure_local(song_id, auth)                     # also starts a library scan after a new download
+    meta = track_mapping.get(song_id) or {}
+    title, artist = meta.get("title"), (meta.get("artist") or "").split(",")[0]
+    if not title:
+        return None
+    for attempt in range(15):
+        try:
+            res = await http.get(f"{NAVIDROME_URL}/rest/search3", params={
+                **auth, "f": "json", "query": title, "songCount": 50, "albumCount": 0, "artistCount": 0})
+            for s in res.json().get("subsonic-response", {}).get("searchResult3", {}).get("song", []) or []:
+                sa = norm(s.get("artist"))
+                if tkey(s.get("title")) == tkey(title) and (norm(artist) in sa or sa in norm(artist)):
+                    return s["id"]
+        except Exception as e:
+            print(f"Looking for {song_id} in the library failed: {e!r}")
+        if attempt in (3, 8):
+            await trigger_scan({**auth, "f": "json"})
+        await asyncio.sleep(4)
+    return None
+
+
+async def add_deezer_tracks_to_playlist(playlist_id: str, song_ids: list, auth: dict):
+    async with _playlist_sem:
+        for sid in song_ids:
+            try:
+                local_id = await navidrome_song_id(sid, auth)
+                if not local_id:
+                    print(f"Playlist {playlist_id}: {sid} is not in the library yet; add it again later")
+                    continue
+                await http.get(f"{NAVIDROME_URL}/rest/updatePlaylist", params={
+                    **auth, "f": "json", "playlistId": playlist_id, "songIdToAdd": local_id})
+                print(f"Playlist {playlist_id}: added {sid} as {local_id}")
+            except Exception as e:
+                print(f"Playlist {playlist_id}: could not add {sid}: {e!r}")
+
+
+async def star_deezer_tracks(song_ids: list, auth: dict, star: bool):
+    async with _playlist_sem:
+        for sid in song_ids:
+            try:
+                if star:
+                    local_id = await navidrome_song_id(sid, auth)
+                else:                                     # only if it is already in the library
+                    raw = sid.replace("deezer-", "")
+                    local_id = await navidrome_song_id(sid, auth) if find_local(raw) else None
+                if local_id:
+                    await http.get(f"{NAVIDROME_URL}/rest/{'star' if star else 'unstar'}",
+                                   params={**auth, "f": "json", "id": local_id})
+                    print(f"{'Starred' if star else 'Unstarred'} {sid} as {local_id}")
+            except Exception as e:
+                print(f"Could not {'star' if star else 'unstar'} {sid}: {e!r}")
+
+
+# ---------- LYRICS (LRCLIB) ----------
+
+_LRC_TS = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
+
+
+def parse_lrc(text: str) -> list:
+    """[(start_ms, line)] from an LRC file; tag lines such as [ar:Artist] are skipped."""
+    lines = []
+    for raw in text.splitlines():
+        stamps = _LRC_TS.findall(raw)
+        if not stamps:
+            continue
+        body = _LRC_TS.sub("", raw).strip()
+        for mm, ss, frac in stamps:
+            ms = (int(mm) * 60 + int(ss)) * 1000
+            if frac:
+                ms += int(frac.ljust(3, "0")[:3])
+            lines.append((ms, body))
+    lines.sort(key=lambda x: x[0])
+    return lines
+
+
+def _clean_title(t: str) -> str:
+    return re.sub(r"\s*[\(\[].*?[\)\]]", "", t).split(" - ")[0].strip() or t
+
+
+async def fetch_lyrics(artist: str, title: str, album=None, duration: int = 0):
+    """{"lrc": synced text | None, "plain": text | None} from LRCLIB, cached (also remembers 'none found')."""
+    first = (artist or "").split(",")[0].strip()
+    key = f"{norm(first)}|{tkey(title)}"
+    hit = store.get("lyrics", key)
+    if hit and hit[1] > time.time():
+        return hit[0] or None
+
+    def pack(d: dict):
+        if d.get("instrumental") and not (d.get("syncedLyrics") or d.get("plainLyrics")):
+            return None
+        out = {"lrc": d.get("syncedLyrics") or None, "plain": d.get("plainLyrics") or None}
+        return out if (out["lrc"] or out["plain"]) else None
+
+    result, failed = None, False
+    try:
+        tmo = httpx.Timeout(10.0, connect=5.0)
+        for q in ({"artist_name": first, "track_name": title, "album_name": album, "duration": duration},
+                  {"artist_name": first, "track_name": _clean_title(title), "duration": duration}):
+            r = await http.get(f"{LRCLIB_URL}/api/get", params={k: v for k, v in q.items() if v},
+                               headers=LYRICS_HEADERS, timeout=tmo)
+            if r.status_code == 200:
+                result = pack(r.json())
+                if result:
+                    break
+            elif r.status_code != 404:
+                failed = True
+                break
+        if not result and not failed:
+            r = await http.get(f"{LRCLIB_URL}/api/search", headers=LYRICS_HEADERS, timeout=tmo,
+                               params={"track_name": _clean_title(title), "artist_name": first})
+            if r.status_code == 200:
+                cands = [c for c in r.json() if c.get("syncedLyrics") or c.get("plainLyrics")]
+                if cands:
+                    gap = lambda c: abs((c.get("duration") or 0) - duration) if duration else 0
+                    best = min(cands, key=lambda c: (gap(c) > 5, 0 if c.get("syncedLyrics") else 1, gap(c)))
+                    if gap(best) <= 15 or not duration:
+                        result = pack(best)
+            elif r.status_code != 404:
+                failed = True
+    except Exception as e:
+        print(f"Lyrics lookup failed for {artist} - {title}: {e!r}")
+        failed = True
+    if not failed:                                     # do not remember network problems
+        store.put("lyrics", key, result or {}, 90 * 86400 if result else 3 * 86400)
+    return result
+
+
+def structured_lyrics(lyr: dict, artist: str, title: str):
+    base = {"displayArtist": artist, "displayTitle": title, "lang": "xxx", "offset": 0}
+    if lyr.get("lrc"):
+        lines = parse_lrc(lyr["lrc"])
+        if lines:
+            return {**base, "synced": True, "line": [{"start": ms, "value": v} for ms, v in lines]}
+    if lyr.get("plain"):
+        return {**base, "synced": False, "line": [{"value": ln} for ln in lyr["plain"].splitlines()]}
+    return None
+
+
+async def lyrics_meta(params: dict):
+    """artist / title / album / duration of the song a client asks lyrics for."""
+    sid = params.get("id", "")
+    if sid.startswith("deezer-"):
+        if sid not in track_mapping:
+            info = (await dz_api(f"/track/{sid.replace('deezer-', '')}")).get("result") or {}
+            if info.get("id"):
+                deezer_track_to_subsonic(info)
+        return track_mapping.get(sid)
+    res = await http.get(f"{NAVIDROME_URL}/rest/getSong", params={**params, "f": "json"})
+    song = res.json().get("subsonic-response", {}).get("song") or {}
+    if not song.get("title"):
+        return None
+    return {"artist": song.get("artist", ""), "title": song["title"], "album": song.get("album"),
+            "duration": song.get("duration", 0)}
 
 
 async def passthrough(endpoint: str, params: dict):
@@ -1088,6 +1350,121 @@ async def subsonic_proxy(endpoint: str, request: Request):
 
         return Response(content=json.dumps(data), media_type="application/json")
         
+    # 1g. LYRICS: Navidrome's own (embedded / .lrc files) first, then LRCLIB
+    if endpoint == "getLyricsBySongId" and params.get("f") == "json":
+        sid = params.get("id", "")
+        if not sid.startswith("deezer-"):
+            try:
+                nav = await http.get(f"{NAVIDROME_URL}/rest/getLyricsBySongId", params=params)
+                found = nav.json().get("subsonic-response", {}).get("lyricsList", {}).get("structuredLyrics")
+                if found:
+                    return Response(content=nav.content, media_type="application/json")
+            except Exception:
+                pass
+        entry = None
+        try:
+            meta = await lyrics_meta(params)
+            if meta:
+                lyr = await fetch_lyrics(meta["artist"], meta["title"], meta.get("album"), meta.get("duration", 0))
+                if lyr:
+                    entry = structured_lyrics(lyr, meta["artist"], meta["title"])
+        except Exception as e:
+            print(f"Lyrics for {sid} failed: {e!r}")
+        body = {"subsonic-response": {"status": "ok", "version": "1.16.1", "openSubsonic": True,
+                                      "lyricsList": {"structuredLyrics": [entry] if entry else []}}}
+        return Response(content=json.dumps(body), media_type="application/json")
+
+    if endpoint == "getLyrics" and params.get("title") and params.get("f") == "json":
+        lyr = await fetch_lyrics(params.get("artist", ""), params["title"])
+        text = None
+        if lyr:
+            text = lyr.get("plain") or "\n".join(v for _, v in parse_lrc(lyr.get("lrc") or ""))
+        if text:
+            return subsonic_ok(lyrics={"artist": params.get("artist", ""), "title": params["title"], "value": text})
+
+    # 1f. PLAYLISTS AND FAVOURITES for Deezer items
+    qp = request.query_params
+    if endpoint in ("star", "unstar"):
+        dz_collections = [a for a in qp.getlist("albumId") if a.startswith(("deezer-playlist-", "deezer-album-"))]
+        dz_songs = [i for i in qp.getlist("id") if i.startswith("deezer-")]
+        if dz_collections or dz_songs:
+            for a in dz_collections:
+                if endpoint == "star":
+                    if not await save_deezer_collection(a):
+                        print(f"Could not save {a} as a playlist")
+                else:
+                    unsave_deezer_collection(a)
+            if dz_songs:
+                spawn(star_deezer_tracks(dz_songs[:MAX_ON_THE_FLY], auth_of(params), endpoint == "star"))
+            rest = [(k, v) for k, v in qp.multi_items()
+                    if not (k == "albumId" and v.startswith(("deezer-playlist-", "deezer-album-")))
+                    and not (k == "id" and v.startswith("deezer-"))]
+            if any(k in ("id", "albumId", "artistId") for k, _ in rest):
+                try:
+                    await http.get(f"{NAVIDROME_URL}/rest/{endpoint}", params=rest)
+                except Exception as e:
+                    print(f"{endpoint}: Navidrome part failed: {e!r}")
+            return subsonic_ok()
+
+    if endpoint == "getPlaylists" and params.get("f") == "json":
+        try:
+            nav = await http.get(f"{NAVIDROME_URL}/rest/getPlaylists", params=params)
+            data = nav.json()
+        except Exception as e:
+            print(f"getPlaylists: Navidrome failed: {e!r}")
+            data = {"subsonic-response": {"status": "ok", "version": "1.16.1"}}
+        node = data.setdefault("subsonic-response", {}).setdefault("playlists", {})
+        lst = node.get("playlist", []) or []
+        for key in sorted(store.items(SAVED_NS)):
+            try:
+                v = await virtual_playlist(f"dzpl-{key}", params.get("u", ""), with_songs=False)
+                if v:
+                    lst.append(v)
+            except Exception as e:
+                print(f"Saved playlist {key} could not be loaded: {e!r}")
+        node["playlist"] = lst
+        return Response(content=json.dumps(data), media_type="application/json")
+
+    if endpoint == "getPlaylist" and params.get("id", "").startswith("dzpl-"):
+        v = await virtual_playlist(params["id"], params.get("u", ""), with_songs=True)
+        if v:
+            return subsonic_ok(playlist=v)
+        raise HTTPException(404, "Playlist not found")
+
+    if endpoint == "deletePlaylist" and params.get("id", "").startswith("dzpl-"):
+        store.delete(SAVED_NS, params["id"].replace("dzpl-", "", 1))
+        return subsonic_ok()
+
+    if endpoint == "updatePlaylist":
+        pid = params.get("playlistId", "")
+        if pid.startswith("dzpl-"):
+            return subsonic_ok()                      # saved Deezer playlists are read-only
+        dz_add = [i for i in qp.getlist("songIdToAdd") if i.startswith("deezer-")]
+        if dz_add:
+            spawn(add_deezer_tracks_to_playlist(pid, dz_add[:MAX_ON_THE_FLY], auth_of(params)))
+            rest = [(k, v) for k, v in qp.multi_items() if not (k == "songIdToAdd" and v.startswith("deezer-"))]
+            if any(k in ("name", "comment", "public", "songIdToAdd", "songIndexToRemove") for k, _ in rest):
+                try:
+                    await http.get(f"{NAVIDROME_URL}/rest/updatePlaylist", params=rest)
+                except Exception as e:
+                    print(f"updatePlaylist: Navidrome part failed: {e!r}")
+            return subsonic_ok()
+
+    if endpoint == "createPlaylist" and not params.get("playlistId"):
+        dz_songs = [i for i in qp.getlist("songId") if i.startswith("deezer-")]
+        if dz_songs:
+            rest = [(k, v) for k, v in qp.multi_items()
+                    if not (k == "songId" and v.startswith("deezer-")) and k != "f"] + [("f", "json")]
+            try:
+                nav = await http.get(f"{NAVIDROME_URL}/rest/createPlaylist", params=rest)
+                new_id = (nav.json().get("subsonic-response", {}).get("playlist") or {}).get("id")
+            except Exception as e:
+                print(f"createPlaylist: Navidrome failed: {e!r}")
+                new_id, nav = None, None
+            if new_id:
+                spawn(add_deezer_tracks_to_playlist(new_id, dz_songs[:MAX_ON_THE_FLY], auth_of(params)))
+                return Response(content=nav.content, media_type="application/json")
+
     # 1c'. LIBRARY ARTIST PICTURES: Navidrome first; if it has none (its image sources are blocked), use Deezer's
     if endpoint == "getCoverArt" and params.get("id", "").startswith("ar-"):
         art_id = params["id"]
